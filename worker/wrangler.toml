@@ -14,6 +14,10 @@ workers_dev = true
 # Run: npx wrangler secret put CDP_API_KEY_ID
 # Run: npx wrangler secret put CDP_API_KEY_SECRET
 
+[[kv_namespaces]]
+binding = "SEARCH_KV"
+id = "1ac4288635c34d3aaafb78cfc86c3f60"
+
 [vars]
 SEARCH_BACKEND = "duckduckgo_lite"
 PRICE_PER_QUERY = "0.02"

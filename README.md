@@ -2,7 +2,7 @@
 
 **Agent-grade web search endpoint. $0.02/query. No API key needed.**
 
-Returns clean structured JSON: `title`, `url`, `snippet`, `date`. Backed by DuckDuckGo Lite (free, no rate limits).
+Returns clean structured JSON: `title`, `url`, `snippet`, `date`. Backed by DuckDuckGo Lite (free, no API key needed).
 
 Built on the [x402 protocol](https://docs.cdp.coinbase.com/x402/docs/welcome) — pay-per-call in USDC on Base, settled atomically via the Coinbase CDP facilitator.
 
@@ -80,7 +80,7 @@ Params: `q` (required) — free-form search text; `limit` (optional, 1-20, defau
 
 ## Rate limits
 
-20 requests/minute per IP. Backend (DDG Lite) has no rate limit.
+20 requests/minute per IP. DuckDuckGo Lite has no documented rate limit but is known to rate-limit aggressively in practice — the in-memory cache helps absorb bursts.
 
 ## Backend architecture
 

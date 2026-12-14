@@ -15,7 +15,7 @@
 // Configuration
 // ---------------------------------------------------------------------------
 const RATE_LIMIT_RPM = 20;
-const CACHE_TTL = 120; // 2 minutes in-memory cache for DDG results
+const CACHE_TTL = 120; // 2 minutes cache for DDG results (Workers KV, falls back to in-memory)
 
 // x402 pricing (USDC on Base)
 const PRICING = {
@@ -36,12 +36,37 @@ const X402_DEFAULT_FACILITATOR = 'https://api.cdp.coinbase.com/platform/v2/x402'
 // ---------------------------------------------------------------------------
 // CDP JWT generation for facilitator auth
 // ---------------------------------------------------------------------------
-async function generateCdpJwt(keyId, keySecretB64, uri) {
-  const keyBytes = atob(keySecretB64);
-  const keyBuffer = new Uint8Array(keyBytes.length);
-  for (let i = 0; i < keyBytes.length; i++) {
-    keyBuffer[i] = keyBytes.charCodeAt(i);
+// Pure-crypto base64 decode (no atob dependency, works in all Workers runtime versions)
+function base64DecodeToBytes(b64) {
+  // Normalize: url-safe -> standard, add padding
+  let s = String(b64).replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const binStr = typeof atob !== 'undefined' ? atob(s) : base64DecodePolyfill(s);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
   }
+  return bytes;
+}
+
+function base64DecodePolyfill(b64) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let str = String(b64).replace(/[^A-Za-z0-9+/=]/g, '');
+  let result = '';
+  for (let i = 0; i < str.length; i += 4) {
+    const a = chars.indexOf(str[i]);
+    const b = chars.indexOf(str[i + 1]);
+    const c = chars.indexOf(str[i + 2]);
+    const d = chars.indexOf(str[i + 3]);
+    result += String.fromCharCode((a << 2) | (b >> 4));
+    if (c >= 0) result += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+    if (d >= 0) result += String.fromCharCode(((c & 3) << 6) | d);
+  }
+  return result;
+}
+
+async function generateCdpJwt(keyId, keySecretB64, uri) {
+  const keyBuffer = base64DecodeToBytes(keySecretB64);
 
   const cryptoKey = await crypto.subtle.importKey(
     'pkcs8', keyBuffer,
@@ -83,6 +108,15 @@ function generateNonce() {
 }
 
 // ---------------------------------------------------------------------------
+// Crypto helpers
+// ---------------------------------------------------------------------------
+async function sha256Hex(input) {
+  const data = new TextEncoder().encode(input);
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ---------------------------------------------------------------------------
 // x402 helpers
 // ---------------------------------------------------------------------------
 function usdcAtomic(usdString) {
@@ -100,11 +134,7 @@ function base64Encode(str) {
 
 function base64Decode(b64) {
   try {
-    let s = String(b64).replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    const binary = atob(s);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const bytes = base64DecodeToBytes(b64);
     return new TextDecoder().decode(bytes);
   } catch {
     return null;
@@ -233,10 +263,36 @@ async function checkPayment(request, endpoint, requestUrl, env) {
   let cdpVerifyToken = '';
   let cdpSettleToken = '';
   if (cdpKeyId && cdpKeySecret) {
-    try {
-      cdpVerifyToken = await generateCdpJwt(cdpKeyId, cdpKeySecret, 'POST api.cdp.coinbase.com/platform/v2/x402/verify');
-      cdpSettleToken = await generateCdpJwt(cdpKeyId, cdpKeySecret, 'POST api.cdp.coinbase.com/platform/v2/x402/settle');
-    } catch (e) { /* proceed without auth */ }
+    // Try KV-cached JWT first
+    const kv = env.SEARCH_KV || null;
+    const keyHash = await sha256Hex(cdpKeyId);
+    const verifyCacheKey = `jwt:verify:${keyHash}`;
+    const settleCacheKey = `jwt:settle:${keyHash}`;
+
+    if (kv) {
+      try {
+        const [cachedVerify, cachedSettle] = await Promise.all([
+          kv.get(verifyCacheKey, { type: 'text' }),
+          kv.get(settleCacheKey, { type: 'text' }),
+        ]);
+        // JWT expires in 120s; cache for ~100s (80% of TTL)
+        if (cachedVerify) cdpVerifyToken = cachedVerify;
+        if (cachedSettle) cdpSettleToken = cachedSettle;
+      } catch { /* KV read failed, generate fresh */ }
+    }
+
+    if (!cdpVerifyToken || !cdpSettleToken) {
+      try {
+        cdpVerifyToken = await generateCdpJwt(cdpKeyId, cdpKeySecret, 'POST api.cdp.coinbase.com/platform/v2/x402/verify');
+        cdpSettleToken = await generateCdpJwt(cdpKeyId, cdpKeySecret, 'POST api.cdp.coinbase.com/platform/v2/x402/settle');
+        // Cache for ~100s (JWT is valid 120s)
+        if (kv) {
+          const jwtTtl = 100;
+          kv.put(verifyCacheKey, cdpVerifyToken, { expirationTtl: jwtTtl }).catch(() => {});
+          kv.put(settleCacheKey, cdpSettleToken, { expirationTtl: jwtTtl }).catch(() => {});
+        }
+      } catch (e) { /* proceed without auth */ }
+    }
   }
 
   const paymentHeader = request.headers.get('x-payment') || request.headers.get('payment-signature') || '';
@@ -309,11 +365,15 @@ async function checkPayment(request, endpoint, requestUrl, env) {
 }
 
 // ---------------------------------------------------------------------------
-// Rate limiting
+// Rate limiting — only applies to paid (searched) endpoints
 // ---------------------------------------------------------------------------
 const rateLimitMap = new Map();
+const FREE_RATE_LIMIT_RPM = 60;
 
-function rateLimited(clientIP) {
+function rateLimited(clientIP, path) {
+  // Free endpoints get a separate, higher limit
+  const freeEndpoints = ['/', '/health', '/coverage', '/icon.png'];
+  const limit = freeEndpoints.includes(path) ? FREE_RATE_LIMIT_RPM : RATE_LIMIT_RPM;
   const now = Date.now();
   const window = 60000;
   const key = `rl:${clientIP}`;
@@ -321,7 +381,7 @@ function rateLimited(clientIP) {
   entries = entries.filter(t => now - t < window);
   entries.push(now);
   rateLimitMap.set(key, entries);
-  return entries.length > RATE_LIMIT_RPM;
+  return entries.length > limit;
 }
 
 // ---------------------------------------------------------------------------
@@ -372,19 +432,33 @@ function textResponse(body, contentType) {
 // DuckDuckGo Lite backend — no API key needed, free, ~10 results per query
 // ---------------------------------------------------------------------------
 const DDG_LITE_URL = 'https://lite.duckduckgo.com/lite/';
-const CACHE = new Map(); // In-memory result cache
+const MEMORY_CACHE = new Map(); // Fallback in-memory cache when KV is unavailable
 
 function cacheKey(query, limit) {
   return `ddg:${query.toLowerCase().trim()}:${limit}`;
 }
 
-async function searchDdg(query, limit = 10) {
+async function searchDdg(query, limit = 10, kv = null) {
   const key = cacheKey(query, limit);
+  const cacheTtlMs = CACHE_TTL * 1000;
 
-  // Check cache
-  const cached = CACHE.get(key);
-  if (cached && Date.now() - cached.ts < CACHE_TTL * 1000) {
-    return cached.results;
+  // Check KV cache first
+  if (kv) {
+    try {
+      const cachedRaw = await kv.get(key, { type: 'text' });
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (Date.now() - cached.ts < cacheTtlMs) {
+          return cached.results;
+        }
+      }
+    } catch { /* KV read failed, fall through to memory */ }
+  }
+
+  // Check in-memory cache (fallback)
+  const memCached = MEMORY_CACHE.get(key);
+  if (memCached && Date.now() - memCached.ts < cacheTtlMs) {
+    return memCached.results;
   }
 
   // Fetch from DDG Lite
@@ -401,10 +475,17 @@ async function searchDdg(query, limit = 10) {
   });
 
   if (!resp.ok) {
-    throw new Error(`DDG Lite returned HTTP ${resp.status}`);
+    // Never echo DDG's raw status — treat blocks (403, 429) as generic backend failure
+    throw new Error('Search backend temporarily unavailable');
   }
 
   const html = await resp.text();
+
+  // Check for block-page / captcha markers before parsing
+  const blockPatterns = /captcha|verify|unusual.?traffic|automated.?access|please.?complete|security.?check/i;
+  if (blockPatterns.test(html) && !html.includes('class="result-')) {
+    throw new Error('Search backend temporarily unavailable');
+  }
 
   // Parse DDG Lite HTML table format
   // Each result is: row with <a rel="nofollow" href="URL">TITLE</a> followed by <td class='result-snippet'>SNIPPET</td>
@@ -444,8 +525,13 @@ async function searchDdg(query, limit = 10) {
     }
   }
 
-  // Cache the results
-  CACHE.set(key, { results, ts: Date.now() });
+  // Cache the results (KV + memory fallback, best-effort)
+  const cacheEntry = { results, ts: Date.now() };
+  MEMORY_CACHE.set(key, cacheEntry);
+  if (kv) {
+    // Fire-and-forget KV write; failure is non-fatal (memory cache still serves)
+    kv.put(key, JSON.stringify(cacheEntry), { expirationTtl: CACHE_TTL }).catch(() => {});
+  }
 
   return results;
 }
@@ -512,13 +598,13 @@ replay with \`x-payment\` or \`PAYMENT-SIGNATURE\` header = base64url(signed pay
 
 ## Source
 
-Backed by DuckDuckGo Lite (free, no API key, no rate limits).
+Backed by DuckDuckGo Lite (free, no API key needed). DDG rate-limits aggressively in practice; the in-memory cache helps absorb bursts.
 `;
 
 // ---------------------------------------------------------------------------
 // Request handlers
 // ---------------------------------------------------------------------------
-async function handleSearch(params) {
+async function handleSearch(params, env) {
   const query = (params.q || '').trim();
   if (!query) {
     return jsonResponse({ error: 'q query param required (search query)' }, 400);
@@ -527,7 +613,8 @@ async function handleSearch(params) {
   const limit = Math.min(Math.max(parseInt(params.limit || '10', 10) || 10, 1), 20);
 
   try {
-    const results = await searchDdg(query, limit);
+    const kv = env.SEARCH_KV || null;
+    const results = await searchDdg(query, limit, kv);
     return jsonResponse({
       query,
       count: results.length,
@@ -546,7 +633,7 @@ async function handleHealth() {
     version: '1.0.0',
     rate_limit_rpm: RATE_LIMIT_RPM,
     cache_ttl_seconds: CACHE_TTL,
-    backend: 'DuckDuckGo Lite (free, no API key)',
+    backend: 'DuckDuckGo Lite (free, no API key needed; DDG rate-limits aggressively in practice)',
     pricing: { search: '$0.02 USD per query' },
   });
 }
@@ -557,7 +644,7 @@ async function handleCoverage() {
     backend: 'DuckDuckGo Lite (https://lite.duckduckgo.com)',
     no_api_key_needed: true,
     max_results_per_query: 10,
-    rate_limited: false,
+    rate_limited: true,
     cache_ttl: CACHE_TTL,
     price_per_query_usd: 0.02,
   });
@@ -586,9 +673,11 @@ export default {
       });
     }
 
-    // Rate limit
-    if (rateLimited(clientIP)) {
-      return errorResponse(429, `Rate limit exceeded: ${RATE_LIMIT_RPM} requests per minute.`);
+    // Rate limit by endpoint type
+    if (rateLimited(clientIP, path)) {
+      const freeEndpoints = ['/', '/health', '/coverage', '/icon.png'];
+      const limit = freeEndpoints.includes(path) ? FREE_RATE_LIMIT_RPM : RATE_LIMIT_RPM;
+      return errorResponse(429, `Rate limit exceeded: ${limit} requests per minute on this endpoint.`);
     }
 
     // Free routes (no x402 gate)
@@ -631,7 +720,7 @@ export default {
       settleResponse = paymentCheck.settleResponse;
       x402Outcome = paymentCheck.x402Outcome || null;
 
-      return withPaymentResponse(await handleSearch(params), settleResponse, x402Outcome);
+      return withPaymentResponse(await handleSearch(params, env), settleResponse, x402Outcome);
     }
 
     return errorResponse(404, 'Endpoint not found. Try GET /search?q=<query>');
