@@ -1,0 +1,19 @@
+name = "web-search"
+main = "src/index.js"
+compatibility_date = "2024-09-23"
+account_id = "d18566c2451b79e9d2f44e6403bbf193"
+workers_dev = true
+
+# x402 payment-ready Web Search API — $0.02/query, powered by DuckDuckGo Lite
+
+# Secrets (set via wrangler secret put):
+#   MERCHANT_ADDRESS — EVM address for USDC settlements on Base
+#   CDP_API_KEY_ID — Coinbase CDP API key ID (x402 facilitator auth)
+#   CDP_API_KEY_SECRET — Coinbase CDP API key secret (base64 PKCS8)
+# Run: npx wrangler secret put MERCHANT_ADDRESS
+# Run: npx wrangler secret put CDP_API_KEY_ID
+# Run: npx wrangler secret put CDP_API_KEY_SECRET
+
+[vars]
+SEARCH_BACKEND = "duckduckgo_lite"
+PRICE_PER_QUERY = "0.02"
