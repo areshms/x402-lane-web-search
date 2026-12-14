@@ -1,8 +1,8 @@
 # Web Search API — x402 Lane
 
-**Agent-grade web search endpoint. $0.02/query. No API key needed.**
+**Agent-grade web search endpoint. $0.02/query. No API key needed to use (Brave API key required on the backend).**
 
-Returns clean structured JSON: `title`, `url`, `snippet`, `date`. Backed by DuckDuckGo Lite (free, no API key needed).
+Returns clean structured JSON: `title`, `url`, `snippet`, `date`. Backed by Brave Search API (primary) + DuckDuckGo Lite (fallback).
 
 Built on the [x402 protocol](https://docs.cdp.coinbase.com/x402/docs/welcome) — pay-per-call in USDC on Base, settled atomically via the Coinbase CDP facilitator.
 
@@ -85,12 +85,21 @@ Params: `q` (required) — free-form search text; `limit` (optional, 1-20, defau
 ## Backend architecture
 
 ```
-Agent → Cloudflare Worker (x402 gate) → DuckDuckGo Lite → Parsed JSON
+Agent → Cloudflare Worker (x402 gate) → Brave Search API (primary)  → Parsed JSON
+         │                               (requires BRAVE_API_KEY)
+         │                          └── DuckDuckGo Lite (fallback)  → Parsed JSON
          │                               (free, no API key)
          └── KV cache (2-min TTL)
 ```
 
-No external API keys. No paid upstream. Zero marginal cost per query.
+Brave Search API is the primary backend (2000 free queries/month on free tier). DuckDuckGo Lite serves as a fallback when Brave is unavailable. Both are aggregated into the same response schema.
+
+## ToS & Honesty
+
+- **Brave Search API**: Accessed under Brave's [Search API Terms of Service](https://brave.com/search/api-terms/). The backend uses a registered API key. Users should be aware that Brave may collect query data per their privacy policy.
+- **DuckDuckGo Lite**: Accessed via the free, publicly available HTML interface at lite.duckduckgo.com. No API agreement applies; DuckDuckGo's [general terms](https://duckduckgo.com/terms) govern.
+
+The worker negotiates between backends transparently. Paid callers always get the $0.02 per query regardless of which backend serves the request.
 
 ## Directory structure
 

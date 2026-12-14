@@ -485,7 +485,47 @@ function textResponse(body, contentType) {
 }
 
 // ---------------------------------------------------------------------------
-// DuckDuckGo Lite backend — no API key needed, free, ~10 results per query
+// Brave Search backend — primary backend. Requires BRAVE_API_KEY secret.
+// Free tier: 2000 queries/month, up to 20 results per query.
+// Rate limit: ~50 req/sec on free tier; we stay well under at ~1 RPM per IP.
+// ToS: Brave Search API terms apply — see https://brave.com/search/api-terms/
+// ---------------------------------------------------------------------------
+const BRAVE_SEARCH_URL = 'https://api.search.brave.com/res/v1/web/search';
+
+async function searchBrave(query, limit = 10, env) {
+  const apiKey = (env && env.BRAVE_API_KEY) || '';
+  if (!apiKey) {
+    throw new Error('BRAVE_API_KEY not configured — falling back');
+  }
+  const resp = await fetch(`${BRAVE_SEARCH_URL}?q=${encodeURIComponent(query)}&count=${Math.min(limit, 20)}&safesearch=moderate`, {
+    headers: {
+      'Accept': 'application/json',
+      'Accept-Encoding': 'gzip',
+      'x-subscription-token': apiKey,
+    },
+  });
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '');
+    throw new Error(`Brave Search error: ${resp.status} — ${body.slice(0, 200)}`);
+  }
+  const data = await resp.json();
+  const webResults = (data.web && data.web.results) || [];
+  const results = webResults.slice(0, limit).map(r => ({
+    title: r.title || '',
+    url: r.url || '',
+    snippet: r.description || r.snippet || '',
+    date: r.published_date || r.age || null,
+    source: 'brave',
+  }));
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// DuckDuckGo Lite backend — fallback. No API key needed, free, ~10 results per
+// query. DDG Lite is aggressive with captcha/rate-limit blocks; use Brave first.
+// ToS: DuckDuckGo Lite is accessed via lite.duckduckgo.com which is a free,
+// publicly available HTML interface. No API agreement applies beyond DDG's
+// general terms (https://duckduckgo.com/terms).
 // ---------------------------------------------------------------------------
 const DDG_LITE_URL = 'https://lite.duckduckgo.com/lite/';
 const MEMORY_CACHE = new Map(); // Fallback in-memory cache when KV is unavailable
@@ -668,18 +708,39 @@ async function handleSearch(params, env) {
 
   const limit = Math.min(Math.max(parseInt(params.limit || '10', 10) || 10, 1), 20);
 
-  try {
-    const kv = env.SEARCH_KV || null;
-    const results = await searchDdg(query, limit, kv);
-    return jsonResponse({
-      query,
-      count: results.length,
-      provider: 'duckduckgo',
-      results,
-    });
-  } catch (err) {
-    return errorResponse(502, `Search backend error: ${err.message}`);
+  // Try Brave first, fall back to DDG Lite on failure
+  let results = null;
+  let provider = null;
+  let errorLog = [];
+
+  if (env.BRAVE_API_KEY) {
+    try {
+      results = await searchBrave(query, limit, env);
+      provider = 'brave';
+    } catch (err) {
+      errorLog.push({ backend: 'brave', error: err.message });
+    }
+  } else {
+    errorLog.push({ backend: 'brave', error: 'BRAVE_API_KEY not set' });
   }
+
+  if (!results) {
+    try {
+      const kv = env.SEARCH_KV || null;
+      results = await searchDdg(query, limit, kv);
+      provider = 'duckduckgo';
+    } catch (err) {
+      errorLog.push({ backend: 'duckduckgo', error: err.message });
+      return errorResponse(502, `Search backend error: ${errorLog.map(e => `${e.backend}: ${e.error}`).join('; ')}`);
+    }
+  }
+
+  return jsonResponse({
+    query,
+    count: results.length,
+    provider,
+    results,
+  });
 }
 
 async function handleHealth() {
@@ -689,17 +750,18 @@ async function handleHealth() {
     version: '1.0.0',
     rate_limit_rpm: RATE_LIMIT_RPM,
     cache_ttl_seconds: CACHE_TTL,
-    backend: 'DuckDuckGo Lite (free, no API key needed; DDG rate-limits aggressively in practice)',
+    backend: 'Brave Search API (primary, requires BRAVE_API_KEY) + DuckDuckGo Lite (fallback, no API key needed; DDG rate-limits aggressively in practice)',
     pricing: { search: '$0.02 USD per query' },
   });
 }
 
 async function handleCoverage() {
   return jsonResponse({
-    provider: 'duckduckgo',
-    backend: 'DuckDuckGo Lite (https://lite.duckduckgo.com)',
-    no_api_key_needed: true,
-    max_results_per_query: 10,
+    provider: 'brave + duckduckgo (fallback)',
+    backend: 'Brave Search API (primary) + DuckDuckGo Lite (fallback, https://lite.duckduckgo.com)',
+    no_api_key_needed: false,
+    brave_api_key_required: true,
+    max_results_per_query: 20,
     rate_limited: true,
     cache_ttl: CACHE_TTL,
     price_per_query_usd: 0.02,
