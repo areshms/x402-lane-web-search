@@ -80,7 +80,7 @@ Params: `q` (required) — free-form search text; `limit` (optional, 1-20, defau
 
 ## Rate limits
 
-20 requests/minute per IP. DuckDuckGo Lite has no documented rate limit but is known to rate-limit aggressively in practice — the in-memory cache helps absorb bursts.
+20 requests/minute per IP (60 RPM on free endpoints). DuckDuckGo Lite rate-limits aggressively in practice — the in-memory cache helps absorb bursts.
 
 ## Backend architecture
 

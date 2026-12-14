@@ -385,6 +385,62 @@ function rateLimited(clientIP, path) {
 }
 
 // ---------------------------------------------------------------------------
+// OpenAPI document
+// ---------------------------------------------------------------------------
+const OAPI_DOC = {
+  openapi: '3.1.0',
+  info: {
+    title: 'Web Search API',
+    version: '1.0.0',
+    description: 'Agent-grade web search endpoint at $0.02/query via x402 protocol (USDC on Base). Backed by DuckDuckGo Lite — free, no API key needed. Returns structured JSON results (title, url, snippet, date). No accounts, no API keys; settle per call, JSON out.',
+    'x-guidance': 'Pay-per-call x402 v2 (scheme exact, USDC on Base permit2, facilitator Coinbase CDP). Unpaid GET on /search returns 402 with PAYMENT-REQUIRED header; pay and replay with x-payment header to receive 200 JSON plus PAYMENT-RESPONSE settle receipt. Free: /health, /coverage, / and this /openapi.json. Rate limit 20 req/min/IP.',
+    contact: { name: 'HMS LLC', email: 'ares.hms@icloud.com' },
+  },
+  servers: [{ url: 'https://web-search.ares-hms.workers.dev' }],
+  tags: [
+    { name: 'Search' },
+    { name: 'Free' },
+  ],
+  paths: {
+    '/search': {
+      get: {
+        operationId: 'webSearch',
+        summary: 'Agent-grade web search — $0.02 per query',
+        description: 'Web search returning title, url, snippet, and date for each result. Backed by DuckDuckGo Lite (free, no API key). Pass q=<query> and optional limit=1-20. Returns clean structured JSON: results[].{title, url, snippet, date, source}.',
+        tags: ['Search'],
+        'x-payment-info': { price: { mode: 'fixed', currency: 'USD', amount: '0.02' }, protocols: [{ x402: {} }] },
+        parameters: [
+          { name: 'q', in: 'query', required: true, schema: { type: 'string' }, description: 'Web search query (free-form text, e.g. latest AI news 2026)' },
+          { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, description: 'Max results to return (default 10, cap 20)' },
+        ],
+        responses: {
+          '200': { description: 'Search results: query, count, provider, results[].{title, url, snippet, date, source}', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
+          '402': { description: 'Payment Required' },
+        },
+      },
+    },
+    '/health': {
+      get: {
+        operationId: 'health',
+        summary: 'Free — service health and rate limit info',
+        tags: ['Free'],
+        security: [],
+        responses: { '200': { description: 'ok, api, version, rate_limit_rpm, cache_ttl_seconds, backend, pricing' } },
+      },
+    },
+    '/coverage': {
+      get: {
+        operationId: 'coverage',
+        summary: 'Free — backend coverage info',
+        tags: ['Free'],
+        security: [],
+        responses: { '200': { description: 'Provider, backend details, pricing' } },
+      },
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Response helpers
 // ---------------------------------------------------------------------------
 function jsonResponse(data, status = 200, paymentResponse = null) {
@@ -681,6 +737,9 @@ export default {
     }
 
     // Free routes (no x402 gate)
+    if (path === '/openapi.json') {
+      return jsonResponse(OAPI_DOC);
+    }
     if (path === '/') {
       return textResponse(LANDING_MD, 'text/markdown; charset=utf-8');
     }
